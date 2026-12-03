@@ -12,6 +12,7 @@ import {
   isStableScore,
   DecisionClient,
   parseDecisionResponse,
+  questionsFor,
   reductionRatio,
   resolveOptions,
   type HistoryToolCall,
@@ -77,8 +78,9 @@ describe('options', () => {
     expect(resolveOptions()).toMatchObject({
       keepThreshold: 0.5,
       preserveRecentMessages: 6,
-      maxStateTokens: 25_000,
-      maxRequestTokens: 30_000,
+      maxStateTokens: 7779,
+      maxRequestTokens: 7800,
+      scorerBatchTokens: 8192,
       truncateHeadChars: 300,
     });
     expect(resolveOptions({
@@ -90,6 +92,14 @@ describe('options', () => {
       preserveRecentMessages: 2,
       truncateHeadChars: 0,
     });
+  });
+
+  it('clamps the request and state caps to the scorer physical batch', () => {
+    expect(resolveOptions({ maxRequestTokens: 16_000 }).maxRequestTokens).toBe(7800);
+    expect(resolveOptions({ scorerBatchTokens: 16_384, maxRequestTokens: 16_000 }).maxRequestTokens).toBe(15_992);
+    expect(resolveOptions({ scorerBatchTokens: 4096, maxRequestTokens: 7800 }).maxRequestTokens).toBe(3704);
+    const tiny = resolveOptions({ maxRequestTokens: 500, maxStateTokens: 25_000 });
+    expect(tiny.maxStateTokens).toBe(479);
   });
 });
 
@@ -195,6 +205,107 @@ describe('state fitting', () => {
     expect(merged.state.history[1]?.tool_calls?.[39]).toMatch(/^t40 Read /);
     expect(merged.state.history[0]?.text).toBe('start');
     expect(merged.state.history[2]?.text).toBe('done');
+  });
+
+  it('folds the oldest calls into a count note when even one line per call does not fit', () => {
+    const messages = [message('user', 'start')];
+    for (let i = 0; i < 300; i += 1) {
+      messages.push(call(`c${i}`, i % 2 ? 'Read' : 'Bash', { file_path: `/repo/src/module-${i}.ts` }, 'x'), result(`c${i}`, 'x'));
+    }
+    messages.push(message('assistant', 'done'));
+    const calls = collectToolCalls(messages, 1);
+    const full = fitState(messages, calls, { ...fit, preserveRecentMessages: 1, maxStateTokens: 100_000 });
+    const folded = fitState(messages, calls, {
+      ...fit,
+      preserveRecentMessages: 1,
+      maxStateTokens: Math.floor(full.tokens * 0.1),
+    });
+    expect(folded.stage).toBe('oldest calls folded');
+    expect(folded.tokens).toBeLessThanOrEqual(Math.floor(full.tokens * 0.1));
+    const json = JSON.stringify(folded.state);
+    expect(json).toContain('older tool calls folded');
+    expect(json).toContain('Read×');
+    expect(json).toContain('Bash×');
+    // pinned first and newest messages survive, newest call lines are kept
+    expect(folded.state.history[0]?.text).toBe('start');
+    expect(folded.state.history.at(-1)?.text).toBe('done');
+    const keptLines = folded.state.history.flatMap((e) => (Array.isArray(e.tool_calls) ? e.tool_calls : []));
+    expect(keptLines.length).toBeGreaterThan(0);
+    expect(keptLines.at(-1)).toMatch(/^t300 /);
+    // the floor is bounded by the budget, not by the number of calls
+    const bigger = fitState(messages, calls, {
+      ...fit,
+      preserveRecentMessages: 1,
+      maxStateTokens: Math.floor(full.tokens * 0.02),
+    });
+    expect(bigger.stage).toBe('oldest calls folded');
+    expect(bigger.tokens).toBeLessThanOrEqual(Math.floor(full.tokens * 0.02));
+  });
+
+  it('compacts and folds a pinned call burst when only the pinned window is too big', () => {
+    const messages = [message('user', 'start')];
+    for (let i = 0; i < 120; i += 1) {
+      messages.push(call(`c${i}`, 'write', { content: 'x'.repeat(300) }, ''), result(`c${i}`, 'x'));
+    }
+    messages.push(message('assistant', 'done'));
+    // pin the whole burst: every message is inside the preserve window
+    const calls = collectToolCalls(messages, 245);
+    const full = fitState(messages, calls, { ...fit, preserveRecentMessages: 245, maxStateTokens: 100_000 });
+    expect(full.stage).toBe('full');
+    const compacted = fitState(messages, calls, {
+      ...fit,
+      preserveRecentMessages: 245,
+      maxStateTokens: Math.floor(full.tokens * 0.5),
+    });
+    expect(compacted.stage).toBe('pinned calls compacted');
+    expect(compacted.tokens).toBeLessThanOrEqual(Math.floor(full.tokens * 0.5));
+    // pinned calls are being degraded to one line each, not structured objects
+    const burst = compacted.state.history.filter((e) => (e.tool_calls?.length ?? 0) > 0);
+    expect(burst.length).toBeGreaterThan(0);
+    expect(burst.some((e) => typeof e.tool_calls![0] === 'string')).toBe(true);
+
+    const folded = fitState(messages, calls, {
+      ...fit,
+      preserveRecentMessages: 245,
+      maxStateTokens: Math.floor(full.tokens * 0.05),
+    });
+    expect(folded.stage).toBe('pinned calls folded');
+    expect(folded.tokens).toBeLessThanOrEqual(Math.floor(full.tokens * 0.05));
+    const json = JSON.stringify(folded.state);
+    expect(json).toContain('recent tool calls folded');
+    expect(json).toContain('write×120');
+    // the pinned first and newest messages survive even the harshest fold
+    expect(folded.state.history[0]?.text).toBe('start');
+    expect(folded.state.history.at(-1)?.text).toBe('done');
+  });
+
+  it('drops collapsed placeholders when their count alone busts the budget', () => {
+    // hundreds of old call-carrying messages: each keeps a ~25-token note
+    // beside its call line, and those notes are the floor the fold cannot
+    // touch (text-less entries drop, note-carrying ones never did)
+    const messages = [message('user', 'start')];
+    for (let i = 0; i < 300; i += 1) {
+      messages.push(
+        call(`c${i}`, 'read', { file_path: `f${i}.ts` }, ''),
+        result(`c${i}`, 'ok'),
+        message('assistant', `note ${i}: ${'y'.repeat(80)}`),
+      );
+    }
+    messages.push(message('assistant', 'done'));
+    const calls = collectToolCalls(messages, 1);
+    const full = fitState(messages, calls, { ...fit, preserveRecentMessages: 1, maxStateTokens: 100_000 });
+    expect(full.stage).toBe('full');
+    const stripped = fitState(messages, calls, {
+      ...fit,
+      preserveRecentMessages: 1,
+      maxStateTokens: Math.floor(full.tokens * 0.06),
+    });
+    // no throw, and it fits
+    expect(stripped.tokens).toBeLessThanOrEqual(Math.floor(full.tokens * 0.06));
+    expect(['hollow notes dropped', 'oldest calls folded', 'old calls merged']).toContain(stripped.stage);
+    // the real content survives: first and last messages are untouched
+    expect(stripped.state.history[0]?.text).toBe('start');
+    expect(stripped.state.history.at(-1)?.text).toBe('done');
   });
 
   it('abridges long texts oldest-first and collapses old messages last', () => {
@@ -415,6 +526,53 @@ describe('compact', () => {
     expect(askCount).toBe(2);
     expect(output.decisions.map((d) => d.action)).toEqual(['drop_result', 'keep', 'keep']);
     expect(output.stats).toMatchObject({ requests: 3, failedBatches: 1 });
+  });
+
+  it('shrinks the state instead of throwing when one call would not fit beside it', async () => {
+    const seen: Seen[] = [];
+    const messages = transcript();
+    const stateTokens = fitState(messages, collectToolCalls(messages, 1), {
+      ...fit,
+      goal: '',
+      preserveRecentMessages: 1,
+      maxStateTokens: 100_000,
+    }).tokens;
+    // Without reserving room up front this leaves only 30 tokens of question
+    // budget: batchCalls would throw "state leaves no room for questions".
+    const output = await compact(messages, fakeJev(() => 0.9, seen), {
+      preserveRecentMessages: 1,
+      maxRequestTokens: stateTokens + 50,
+    });
+    expect(seen.length).toBeGreaterThan(0);
+    expect(output.stats.requests).toBeGreaterThan(0);
+    expect(output.stats.stateStage).not.toBe('');
+    expect(seen.flatMap((r) => r.questions).sort()).toContain('call_t1');
+  });
+
+  it('bounds the question cost of a freak tool name instead of killing the pass', async () => {
+    const freakName = 'x'.repeat(4000);
+    const freak = collectToolCalls(
+      [call('tool-1', freakName, { q: 1 }, ''), result('tool-1', 'y')],
+      0,
+    )[0]!;
+    expect(estimateTokens(JSON.stringify(questionsFor(freak)))).toBeLessThan(250);
+
+    // with a tight request budget the unbounded name used to throw
+    // "state leaves no room for questions" on every pass
+    const seen: Seen[] = [];
+    const messages = [
+      message('user', 'start'),
+      call('tool-1', freakName, { q: 1 }, ''),
+      result('tool-1', 'y'),
+      message('assistant', 'done'),
+    ];
+    const output = await compact(messages, fakeJev((name) => (name.startsWith('call_') ? 0.9 : 0.1), seen), {
+      preserveRecentMessages: 1,
+      maxRequestTokens: 1000,
+    });
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.flatMap((r) => r.questions).sort()).toEqual(['call_t1', 'result_t1']);
+    expect(output.decisions.map((d) => d.action)).toEqual(['drop_result']);
   });
 });
 

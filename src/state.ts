@@ -189,8 +189,14 @@ export function goalFromMessages(messages: readonly Message[]): string {
  * until it fits `maxStateTokens`: tool inputs are truncated, then long texts
  * are abridged oldest-first (pinned messages last), then old messages collapse
  * to a one-line note, then old tool calls shrink to one line each, then old
- * messages that carry no call are left out, then runs of old call-only
- * messages are folded into one entry. Throws when even that is too big.
+ * messages that carry no call are left out, old collapsed placeholders are
+ * dropped (a long session has O(messages) of them — a floor no fixed budget
+ * can meet), runs of old call-only messages are folded into one entry, then
+ * the oldest non-pinned call lines fold into a single count note. If even that does not fit — a burst of
+ * parallel calls inside the pinned window — the pinned calls degrade the
+ * same way: one line each, then folded into a count note. The floor is
+ * therefore O(maxStateTokens) for any session; the throw is reserved for a
+ * truly pathological state.
  */
 export function fitState(
   messages: readonly Message[],
@@ -264,6 +270,21 @@ export function fitState(
     if (fits()) return fitted(history, tokens, 'old messages collapsed');
   }
 
+  // A collapsed note is O(1), but a long session has O(messages) of them: a
+  // 700-message history keeps ~700 notes at ~25 tokens each even after every
+  // call line is folded — a floor no fixed budget can meet (observed: 20k
+  // tokens against a 7k cap with everything else maximally shrunk). Strip the
+  // oldest placeholders; the call-carrying entries keep marking the shape.
+  const hollowNote = /^\[… \d+ chars omitted …\]$/;
+  for (const index of order) {
+    const entry = history[index]!;
+    if (pinned(entry) || !hollowNote.test(entry.text)) continue;
+    shrink(index, (e) => {
+      e.text = '';
+    });
+    if (fits()) return fitted(history, tokens, 'hollow notes dropped');
+  }
+
   const byMessage = callsByMessage(calls);
   for (const index of order) {
     const entry = history[index]!;
@@ -297,6 +318,89 @@ export function fitState(
   perEntry = history.map(entryTokens);
   tokens = baseTokens + perEntry.reduce((sum, n) => sum + n, 0);
   if (fits()) return fitted(history, tokens, 'old calls merged');
+
+  // The pinned window (first + newest messages) keeps the structured form of
+  // its calls — id, tool, input, result note — an envelope paid per call, so
+  // a recent burst of parallel tool calls puts the floor above any budget
+  // (observed: 20k tokens against a 7k cap). Degrade pinned calls exactly the
+  // way old ones were degraded: one line per call.
+  for (const index of history.map((_, i) => i)) {
+    const entry = history[index];
+    if (!entry || !pinned(entry)) continue;
+    if ((entry.tool_calls?.length ?? 0) === 0) continue;
+    if (typeof entry.tool_calls![0] === 'string') continue; // already lines
+    const own = byMessage.get(entry.i);
+    if (!own || own.length === 0) continue;
+    shrink(index, (e) => {
+      e.tool_calls = own.map(compactCall);
+    });
+    if (fits()) return fitted(history, tokens, 'pinned calls compacted');
+  }
+
+  // Final stages: one line per call is still O(calls), old or pinned. Fold
+  // the oldest non-pinned lines into a count note first; if that is still not
+  // enough, fold the pinned lines the same way. After both, the floor is a
+  // handful of fixed-size texts plus one note — O(maxStateTokens) for any
+  // session, so the throw below stays pathological.
+  const foldCallLines = (wantPinned: boolean): boolean => {
+    // headroom so the count note itself always fits (a note lists at most a
+    // few dozen tool names)
+    const NOTE_RESERVE = 150;
+    const fitsWithNote = (): boolean => tokens + NOTE_RESERVE <= options.maxStateTokens;
+    const counts = new Map<string, number>();
+    let folded = 0;
+    let noteI = 0;
+    let noteRole: HistoryEntry['role'] = 'user';
+    const removed = new Set<number>();
+    const foldOrder = history
+      .map((entry, index) => ({ entry, index }))
+      .filter(({ entry }) => pinned(entry) === wantPinned && (entry.tool_calls?.length ?? 0) > 0);
+    for (const { entry, index } of foldOrder) {
+      if (fitsWithNote()) break;
+      // fold line by line (an entry can carry a whole merged run): the newest
+      // lines stay, the oldest go into the count note
+      const lines = entry.tool_calls as string[];
+      while (lines.length > 0 && !fitsWithNote()) {
+        const line = lines.shift()!;
+        if (folded === 0) {
+          noteI = entry.i;
+          noteRole = entry.role;
+        }
+        const tool = line.split(' ')[1] ?? 'tool';
+        counts.set(tool, (counts.get(tool) ?? 0) + 1);
+        folded += 1;
+        tokens += entryTokens(entry) - (perEntry[index] ?? 0);
+        perEntry[index] = entryTokens(entry);
+      }
+      // a text-less entry with no lines left carries no information: drop it
+      if (lines.length === 0 && entry.text === '') removed.add(index);
+    }
+    if (folded > 0) {
+      history = history.filter((_, i) => !removed.has(i));
+      perEntry = history.map(entryTokens);
+      tokens = baseTokens + perEntry.reduce((sum, n) => sum + n, 0);
+      const summary = Array.from(counts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .map(([tool, n]) => `${tool}×${n}`)
+        .join(' ');
+      const note: HistoryEntry = {
+        i: noteI,
+        role: noteRole,
+        text: `[… ${folded} ${wantPinned ? 'recent' : 'older'} tool calls folded: ${summary} …]`,
+      };
+      // the note must never break a state that otherwise fits
+      if (tokens + entryTokens(note) <= options.maxStateTokens) {
+        let at = history.findIndex((e) => e.i >= noteI);
+        if (at === -1) at = history.length;
+        history.splice(at, 0, note);
+        perEntry.splice(at, 0, entryTokens(note));
+        tokens += perEntry[at] ?? 0;
+      }
+    }
+    return fits();
+  };
+  if (foldCallLines(false)) return fitted(history, tokens, 'oldest calls folded');
+  if (foldCallLines(true)) return fitted(history, tokens, 'pinned calls folded');
 
   throw new Error(
     `history too large for Jev (~${tokens} tokens after truncation, limit ${options.maxStateTokens})`,

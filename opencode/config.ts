@@ -12,6 +12,8 @@ export interface OpenCodeConfig {
   preserveRecentMessages?: number;
   maxStateTokens?: number;
   maxRequestTokens?: number;
+  /** Scorer physical batch size (`llama-server -ub`). Default 8192; clamps maxRequestTokens. */
+  scorerBatchTokens?: number;
   truncateHeadChars?: number;
   /** Hard cap for one decision round-trip, ms. Default 60000. */
   fetchTimeoutMs?: number;
@@ -171,6 +173,7 @@ export function resolveOpenCodeConfig(
     preserveRecentMessages: 'CONDENSE_PRESERVE_RECENT_MESSAGES',
     maxStateTokens: 'CONDENSE_MAX_STATE_TOKENS',
     maxRequestTokens: 'CONDENSE_MAX_REQUEST_TOKENS',
+    scorerBatchTokens: 'CONDENSE_SCORER_BATCH_TOKENS',
     truncateHeadChars: 'CONDENSE_TRUNCATE_HEAD_CHARS',
   } as const;
   const compactNumbers: Partial<CompactOptions> = {};
@@ -179,6 +182,7 @@ export function resolveOpenCodeConfig(
     'preserveRecentMessages',
     'maxStateTokens',
     'maxRequestTokens',
+    'scorerBatchTokens',
     'truncateHeadChars',
   ] as const) {
     const value = options[key];

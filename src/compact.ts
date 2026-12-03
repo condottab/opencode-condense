@@ -1,5 +1,5 @@
 import { noulAnswer } from './request.js';
-import { collectToolCalls, estimateTokens, fitState } from './state.js';
+import { collectToolCalls, estimateTokens, fitState, truncate } from './state.js';
 import type {
   CallAnswer,
   CallDecision,
@@ -20,17 +20,37 @@ export const DEFAULT_OPTIONS: ResolvedCompactOptions = {
   preserveRecentMessages: 6,
   maxStateTokens: 25_000,
   maxRequestTokens: 30_000,
+  scorerBatchTokens: 8192,
   truncateHeadChars: 300,
 };
 
 /** Tokens the request envelope (`model`, key names) adds around state and questions. */
 const REQUEST_OVERHEAD_TOKENS = 20;
 
+/**
+ * Slack between the estimated request budget and the scorer's physical batch.
+ * systemone (llama-server) rejects a prompt above `-ub` outright; the estimate
+ * is chars/words based, so the cap stays below the hard limit.
+ */
+const REQUEST_TOKEN_MARGIN = 392;
+
 function finite(value: number | undefined, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
 
 export function resolveOptions(options: CompactOptions = {}): ResolvedCompactOptions {
+  // A request is state + one batch of questions + envelope, and systemone
+  // does not chunk prompts: llama-server returns 500 when a prompt exceeds
+  // its physical batch. Clamp here so an oversized config cannot construct
+  // such a request in the first place.
+  const scorerBatchTokens = Math.max(
+    1,
+    finite(options.scorerBatchTokens, DEFAULT_OPTIONS.scorerBatchTokens),
+  );
+  const maxRequestTokens = Math.min(
+    Math.max(1, finite(options.maxRequestTokens, DEFAULT_OPTIONS.maxRequestTokens)),
+    Math.max(1, scorerBatchTokens - REQUEST_TOKEN_MARGIN),
+  );
   return {
     goal: options.goal ?? DEFAULT_OPTIONS.goal,
     keepThreshold: finite(options.keepThreshold, DEFAULT_OPTIONS.keepThreshold),
@@ -40,11 +60,12 @@ export function resolveOptions(options: CompactOptions = {}): ResolvedCompactOpt
         finite(options.preserveRecentMessages, DEFAULT_OPTIONS.preserveRecentMessages),
       ),
     ),
-    maxStateTokens: Math.max(1, finite(options.maxStateTokens, DEFAULT_OPTIONS.maxStateTokens)),
-    maxRequestTokens: Math.max(
-      1,
-      finite(options.maxRequestTokens, DEFAULT_OPTIONS.maxRequestTokens),
+    maxStateTokens: Math.min(
+      Math.max(1, finite(options.maxStateTokens, DEFAULT_OPTIONS.maxStateTokens)),
+      Math.max(1, maxRequestTokens - REQUEST_OVERHEAD_TOKENS - 1),
     ),
+    maxRequestTokens,
+    scorerBatchTokens,
     truncateHeadChars: Math.max(
       0,
       Math.floor(finite(options.truncateHeadChars, DEFAULT_OPTIONS.truncateHeadChars)),
@@ -54,14 +75,18 @@ export function resolveOptions(options: CompactOptions = {}): ResolvedCompactOpt
 
 /** The two `noul` questions asked about one call: keep the call, keep its result. */
 export function questionsFor(call: ToolCall): DecisionQuestions {
+  // The tool name is embedded in the instructions but bounded: a freak name
+  // (thousands of chars) would otherwise price one call's questions above
+  // the whole question budget and kill every pass of the session.
+  const tool = truncate(call.tool, 48);
   return {
     [`call_${call.id}`]: {
       type: 'noul',
-      instructions: `Tool call ${call.id} (${call.tool}) should stay in the history: knowing this call was made, with its input, still matters for what the assistant does next`,
+      instructions: `Tool call ${call.id} (${tool}) should stay in the history: knowing this call was made, with its input, still matters for what the assistant does next`,
     },
     [`result_${call.id}`]: {
       type: 'noul',
-      instructions: `The full output of tool call ${call.id} (${call.tool}, ${call.resultChars} chars) should stay in the history verbatim: the assistant still needs its contents and re-running the tool would not do`,
+      instructions: `The full output of tool call ${call.id} (${tool}, ${call.resultChars} chars) should stay in the history verbatim: the assistant still needs its contents and re-running the tool would not do`,
     },
   };
 }
@@ -321,7 +346,25 @@ export async function compact(
   let failedBatches = 0;
   let scoredAny = false;
   if (toAsk.length > 0) {
-    const state = fitState(messages, calls, resolved);
+    // Guarantee the minimum viable request before fitting: even the cheapest
+    // single call's questions must fit beside the state. If an unusually large
+    // question set would otherwise leave `batchCalls` with nothing it can send,
+    // shrink the state (the fold stage can always go smaller) instead of
+    // failing the pass — one awkward call must not kill the whole session.
+    let cheapest = Number.POSITIVE_INFINITY;
+    for (const call of toAsk) {
+      cheapest = Math.min(cheapest, estimateTokens(JSON.stringify(questionsFor(call))));
+    }
+    const stateBudgetForOne = resolved.maxRequestTokens - REQUEST_OVERHEAD_TOKENS - cheapest;
+    if (stateBudgetForOne < 1) {
+      throw new Error(
+        `one tool call's questions exceed the request budget (~${cheapest} tokens, limit ${resolved.maxRequestTokens})`,
+      );
+    }
+    const state = fitState(messages, calls, {
+      ...resolved,
+      maxStateTokens: Math.min(resolved.maxStateTokens, stateBudgetForOne),
+    });
     fitted = state;
     batches = batchCalls(toAsk, state.tokens, resolved);
     for (const batch of batches) {

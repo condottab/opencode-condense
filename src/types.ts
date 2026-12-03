@@ -118,8 +118,10 @@ export interface CompactOptions {
   preserveRecentMessages?: number;
   /** Estimated token ceiling for the state. Default 25000. */
   maxStateTokens?: number;
-  /** Estimated token ceiling for state plus one batch of questions. Default 30000. */
+  /** Estimated token ceiling for state plus one batch of questions. Default 30000, clamped to the scorer's physical batch. */
   maxRequestTokens?: number;
+  /** Scorer physical batch size (`llama-server -ub`). Default 8192. */
+  scorerBatchTokens?: number;
   /** Characters of a dropped tool result to retain. Default 300. */
   truncateHeadChars?: number;
   /**
@@ -135,6 +137,7 @@ export interface ResolvedCompactOptions {
   preserveRecentMessages: number;
   maxStateTokens: number;
   maxRequestTokens: number;
+  scorerBatchTokens: number;
   truncateHeadChars: number;
 }
 
